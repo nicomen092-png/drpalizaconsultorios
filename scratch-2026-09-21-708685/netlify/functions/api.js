@@ -1,6 +1,7 @@
 // API única de la app: POST /api  { action, ...datos }
-// Roles: "enfermera" (secciones I-IV, se auto-registra con un código) y
-// "doctor" (además la sección V; sus cuentas las asigna la clínica por variable de entorno, no se auto-registran).
+// Roles: "enfermera" (secciones I-IV; entra solo con su usuario, sin contraseña) y
+// "doctor" (además la sección V; entra con usuario y contraseña. Crear una cuenta de doctor
+// exige el código de registro DOCTOR_CODE, o la asigna la clínica en DOCTOR_ACCOUNTS / pestaña "Doctores").
 const crypto = require('crypto');
 const { promisify } = require('util');
 const scrypt = promisify(crypto.scrypt);
@@ -8,7 +9,7 @@ const scrypt = promisify(crypto.scrypt);
 const env = process.env;
 const USE_MEMORY = env.USE_MEMORY === '1';
 const JWT_SECRET = env.JWT_SECRET || (USE_MEMORY ? 'dev-secret-only' : '');
-const CODES = { enfermera: env.NURSE_CODE || (USE_MEMORY ? 'enfermera123' : '') };
+const DOCTOR_CODE = env.DOCTOR_CODE || (USE_MEMORY ? 'doctor123' : '');
 
 // Acepta el link completo de la hoja (https://docs.google.com/spreadsheets/d/ID/edit)
 // o solo el ID, para que se pueda pegar el link tal cual en SHEET_ID.
@@ -29,7 +30,7 @@ function envDoctorAccounts() {
   if (!raw && USE_MEMORY) raw = 'doctor:doctor1234:Doctora Demo';
   return String(raw || '').split(/[\n;]+/).map((s) => s.trim()).filter(Boolean).map((entry) => {
     const [usuario, password, ...rest] = entry.split(':');
-    return { usuario: norm(usuario), password: (password || '').trim(), nombre: (rest.join(':').trim() || usuario || '').trim() };
+    return { usuario: userKey(usuario), password: (password || '').trim(), nombre: (rest.join(':').trim() || usuario || '').trim() };
   }).filter((a) => a.usuario && a.password);
 }
 async function doctorAccounts() {
@@ -38,7 +39,7 @@ async function doctorAccounts() {
     try {
       const rows = await db().all('Doctores');
       for (const r of rows) {
-        const usuario = norm(r.usuario);
+        const usuario = userKey(r.usuario);
         const password = (r.password || '').trim();
         if (!usuario || !password) continue;
         merged.set(usuario, { usuario, password, nombre: (r.nombre || usuario).trim() });
@@ -66,6 +67,7 @@ const SCHEMA = {
     'id', 'apellidos_nombres', 'fecha_nacimiento', 'sexo', 'ocupacion', 'direccion',
     'lugar_nacimiento', 'dni', 'email', 'estado_civil', 'familiar_responsable',
     'fecha_inscripcion', 'como_se_entero', 'creado_por', 'creado',
+    'telefono', // al final a propósito: las hojas ya creadas leen por posición y no se desordenan
   ],
   // Cada visita = una "hoja" de historia clínica: secciones II, III y IV
   Visitas: ['id', 'paciente_id', 'fecha', 'antecedentes', 'familiares', 'vitales', 'registrado_por', 'creado'],
@@ -126,8 +128,10 @@ function sheetsStore() {
     }
     for (const [tab, cols] of Object.entries(SCHEMA)) {
       const head = await call(`/values/${tab}!1:1`);
-      if (!head.values || !head.values[0]) {
-        await call(`/values/${tab}!A1?valueInputOption=RAW`, 'PUT', { values: [HEADER_LABELS[tab] || cols] });
+      const labels = HEADER_LABELS[tab] || cols;
+      // Escribe la cabecera si no existe, o la completa si se agregaron columnas nuevas (ej. telefono)
+      if ((head.values?.[0]?.length || 0) < labels.length) {
+        await call(`/values/${tab}!A1?valueInputOption=RAW`, 'PUT', { values: [labels] });
       }
     }
   }
@@ -206,6 +210,8 @@ const uid = () => crypto.randomUUID();
 const today = () => new Date().toISOString().slice(0, 10);
 const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 const str = (v, max = 300) => String(v ?? '').trim().slice(0, max);
+// Usuario normalizado: sin tildes, minúsculas y sin espacios (igual al registrar y al ingresar)
+const userKey = (s) => norm(s).replace(/\s+/g, '');
 
 // Limpia un objeto plano de formulario (solo textos/booleanos, longitud limitada)
 function cleanFlat(o) {
@@ -223,31 +229,46 @@ const cleanPatient = (p) => Object.fromEntries(PATIENT_FIELDS.map((c) => [c, str
 // ───────────────────────── Acciones ─────────────────────────
 const actions = {
   // ---- públicas ----
-  // Solo enfermeras se auto-registran. Las cuentas de doctor las asigna la clínica (DOCTOR_ACCOUNTS).
+  // Enfermera(o): solo nombre y usuario, sin contraseña.
+  // Doctor(a): contraseña (mín. 8) + código de registro de doctores (DOCTOR_CODE), para que
+  // una enfermera no pueda crearse una cuenta de doctor.
   async register({ body }) {
     const nombre = str(body.nombre, 80);
-    const usuario = norm(body.usuario).replace(/\s+/g, '');
+    const usuario = userKey(body.usuario);
+    const rol = body.rol === 'doctor' ? 'doctor' : 'enfermera';
     if (!nombre || !usuario) fail(400, 'Nombre y usuario son obligatorios');
-    if (String(body.password || '').length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres');
-    if (!CODES.enfermera) fail(500, 'El servidor no tiene configurado el código de registro (NURSE_CODE)');
-    if (String(body.codigo || '') !== CODES.enfermera) fail(403, 'Código de registro incorrecto');
+    let hash = '';
+    if (rol === 'doctor') {
+      if (!DOCTOR_CODE) fail(403, 'El registro de doctores no está habilitado: pide a la clínica que cree tu cuenta');
+      if (!safeEqual(String(body.codigo || ''), DOCTOR_CODE)) fail(403, 'Código de registro de doctores incorrecto');
+      if (String(body.password || '').length < 8) fail(400, 'La contraseña debe tener al menos 8 caracteres');
+      hash = await hashPassword(body.password);
+    }
     const [users, doctors] = [await db().all('Usuarios'), await doctorAccounts()];
     if (users.some((u) => u.usuario === usuario) || doctors.some((d) => d.usuario === usuario)) fail(409, 'Ese usuario ya existe');
-    const user = { id: uid(), nombre, usuario, rol: 'enfermera', hash: await hashPassword(body.password), creado: new Date().toISOString() };
+    const user = { id: uid(), nombre, usuario, rol, hash, creado: new Date().toISOString() };
     await db().append('Usuarios', user);
     return session(user);
   },
   async login({ body }) {
-    const usuario = norm(body.usuario);
+    const usuario = userKey(body.usuario);
     const password = String(body.password || '');
+    if (!usuario) fail(400, 'Escribe tu usuario');
+    const needPassword = () => { if (!password) fail(401, 'Las cuentas de doctor(a) requieren contraseña'); };
+    // Doctores asignados por la clínica (DOCTOR_ACCOUNTS o pestaña "Doctores")
     const doc = (await doctorAccounts()).find((d) => d.usuario === usuario);
     if (doc) {
+      needPassword();
       if (!safeEqual(password, doc.password)) fail(401, 'Usuario o contraseña incorrectos');
       return session({ id: 'doctor:' + doc.usuario, nombre: doc.nombre, usuario: doc.usuario, rol: 'doctor' });
     }
     const users = await db().all('Usuarios');
     const user = users.find((u) => u.usuario === usuario);
-    if (!user || !(await checkPassword(password, user.hash))) fail(401, 'Usuario o contraseña incorrectos');
+    if (!user) fail(401, 'No existe ese usuario. Si eres enfermera(o), crea tu cuenta en "Crear cuenta"');
+    if (user.rol === 'doctor') {
+      needPassword();
+      if (!(await checkPassword(password, user.hash))) fail(401, 'Usuario o contraseña incorrectos');
+    }
     return session(user);
   },
 
