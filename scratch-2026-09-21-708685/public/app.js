@@ -74,8 +74,11 @@ function shell(content) {
 }
 
 // ───────── vistas ─────────
-function viewAuth(mode = 'login') {
+// Enfermera(o): solo nombre y usuario, sin contraseña. Doctor(a): contraseña (y código para crear la cuenta).
+let authRole = 'enfermera';
+function viewAuth(mode = 'login', keep = {}) {
   const reg = mode === 'register';
+  const doc = authRole === 'doctor';
   $app.innerHTML = `
     <div class="auth"><div class="card">
       <a class="brand" style="font-size:24px"><span>Dr. Paliza<small>CONSULTORIOS</small></span><span class="cross">+</span></a>
@@ -83,19 +86,23 @@ function viewAuth(mode = 'login') {
       <div class="sub">Acceso exclusivo para el personal de la clínica</div>
       <div class="tabs">
         <button class="${reg ? '' : 'on'}" data-act="auth-mode" data-mode="login">Ingresar</button>
-        <button class="${reg ? 'on' : ''}" data-act="auth-mode" data-mode="register">Crear cuenta de enfermera(o)</button>
+        <button class="${reg ? 'on' : ''}" data-act="auth-mode" data-mode="register">Crear cuenta</button>
       </div>
       <form data-form="${mode}" class="grid">
-        ${reg ? field('Nombre completo', 'nombre', '', { req: 1 }) : ''}
-        ${field('Usuario', 'usuario', '', { req: 1 })}
-        ${field('Contraseña' + (reg ? ' (mín. 8 caracteres)' : ''), 'password', '', { type: 'password', req: 1 })}
-        ${reg ? field('Código de registro (te lo da la clínica)', 'codigo', '', { type: 'password', req: 1 }) : ''}
+        <div class="choices" style="margin:0">
+          <label><input type="radio" name="rol" value="enfermera" data-act="auth-role" ${doc ? '' : 'checked'}>Enfermera(o)</label>
+          <label><input type="radio" name="rol" value="doctor" data-act="auth-role" ${doc ? 'checked' : ''}>Doctor(a)</label>
+        </div>
+        ${reg ? field('Nombre completo', 'nombre', keep.nombre, { req: 1 }) : ''}
+        ${field('Usuario', 'usuario', keep.usuario, { req: 1 })}
+        ${doc ? field('Contraseña' + (reg ? ' (mín. 8 caracteres)' : ''), 'password', '', { type: 'password', req: 1 }) : ''}
+        ${doc && reg ? field('Código de registro de doctores (te lo da la clínica)', 'codigo', '', { type: 'password', req: 1 }) : ''}
         <button class="btn">${reg ? 'Crear cuenta' : 'Ingresar'}</button>
       </form>
       <div class="err" id="err"></div>
-      ${reg
-        ? `<div class="sub">Esta cuenta será de enfermera(o). Las cuentas de doctor(a) las crea la clínica; ingresa con el usuario y la contraseña que te dieron.</div>`
-        : `<div class="sub">¿Eres enfermera(o) y aún no tienes cuenta? <a href="#" data-act="auth-mode" data-mode="register">Créala aquí</a>.</div>`}
+      ${doc
+        ? ''
+        : `<div class="sub">Las enfermeras(os) entran solo con su usuario, sin contraseña.</div>`}
     </div></div>`;
 }
 
@@ -140,8 +147,9 @@ function viewPatientForm(p) {
         ${field('Dirección', 'direccion', p.direccion, { cls: 'c9' })}
         ${field('Estado civil', 'estado_civil', p.estado_civil, { cls: 'c3' })}
         ${field('Lugar de nacimiento', 'lugar_nacimiento', p.lugar_nacimiento, { cls: 'c6' })}
-        ${field('E-mail', 'email', p.email, { cls: 'c6', type: 'email' })}
         ${field('Familiar responsable', 'familiar_responsable', p.familiar_responsable, { cls: 'c6' })}
+        ${field('E-mail', 'email', p.email, { cls: 'c6', type: 'email' })}
+        ${field('Teléfono / celular', 'telefono', p.telefono, { cls: 'c6', type: 'tel' })}
         ${field('Fecha de inscripción', 'fecha_inscripcion', p.fecha_inscripcion, { cls: 'c3', type: 'date' })}
         ${field('¿Cómo se enteró del Dr. Paliza?', 'como_se_entero', p.como_se_entero, { cls: 'c6' })}
       </div>
@@ -263,7 +271,7 @@ async function viewPatient(id) {
         <div><span>Sexo</span><b>${esc(p.sexo) || '—'}</b></div><div><span>D.N.I.</span><b>${esc(p.dni) || '—'}</b></div>
         <div><span>Ocupación</span><b>${esc(p.ocupacion) || '—'}</b></div><div><span>Estado civil</span><b>${esc(p.estado_civil) || '—'}</b></div>
         <div><span>Dirección</span><b>${esc(p.direccion) || '—'}</b></div><div><span>Lugar de nacimiento</span><b>${esc(p.lugar_nacimiento) || '—'}</b></div>
-        <div><span>E-mail</span><b>${esc(p.email) || '—'}</b></div><div><span>Familiar responsable</span><b>${esc(p.familiar_responsable) || '—'}</b></div>
+        <div><span>E-mail</span><b>${esc(p.email) || '—'}</b></div><div><span>Teléfono</span><b>${esc(p.telefono) || '—'}</b></div><div><span>Familiar responsable</span><b>${esc(p.familiar_responsable) || '—'}</b></div>
         <div><span>¿Cómo se enteró?</span><b>${esc(p.como_se_entero) || '—'}</b></div>
       </div>
     </div>
@@ -318,6 +326,13 @@ document.addEventListener('click', (e) => {
   const act = b.dataset.act;
   if (act === 'logout') logout();
   if (act === 'auth-mode') viewAuth(b.dataset.mode);
+  if (act === 'auth-role') {
+    // Cambiar entre enfermera y doctor muestra/oculta la contraseña; conserva lo ya escrito
+    const f = b.closest('form');
+    const keep = { nombre: f.elements.nombre?.value, usuario: f.elements.usuario?.value };
+    authRole = b.value;
+    viewAuth(f.dataset.form, keep);
+  }
   if (act === 'add-row') b.closest('form').querySelector('tbody').insertAdjacentHTML('beforeend', sessionRow());
   if (act === 'del-row') { const tb = b.closest('tbody'); b.closest('tr').remove(); if (!tb.children.length) tb.insertAdjacentHTML('beforeend', sessionRow()); }
 });
